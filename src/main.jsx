@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
@@ -36,6 +36,7 @@ import {
   translations
 } from "./systemData";
 import "./styles.css";
+import { authLogin, authRegister, getReports, setToken } from "./api";
 
 const navItems = [
   { id: "dashboard", icon: LayoutDashboard },
@@ -48,6 +49,35 @@ const navItems = [
 ];
 
 const severityRank = { critical: 4, high: 3, moderate: 2, low: 1 };
+const statusMap = { pending: "pending", approved: "pending", dispatched: "enRoute", rejected: "closed" };
+
+function reportToIncident(report) {
+  const media = report.media_urls?.length ? report.media_urls : report.media || [];
+  const confidence = report.accident_confidence ?? report.ai_results?.confidence ?? 0;
+  const detectedPeople = report.detected_people?.length ? report.detected_people : report.ai_results?.detectedPeople || [];
+  const requester = report.requester_snapshot?.requester;
+
+  return {
+    id: `R-${report.id}`,
+    backendId: report.id,
+    source: report.source,
+    location: report.address || report.location?.address || "Unknown location",
+    region: report.address || report.location?.region || report.source,
+    severity: report.severity || "high",
+    status: statusMap[report.status] || "pending",
+    summary: report.description || report.title || "Incoming emergency report",
+    cameraNode: report.source === "ai" ? "AI accident detector" : "Mobile app",
+    confidence: Math.round(Number(confidence) || 0),
+    coords: report.latitude && report.longitude ? `${report.latitude}, ${report.longitude}` : "Not provided",
+    victims: detectedPeople.length || (requester ? 1 : 0),
+    vehicles: requester?.vehicle_plate || requester?.vehicle_number || "Unknown",
+    equipment: ["Ambulance", "Police", "Civil defense"],
+    media,
+    time: report.created_at ? new Date(report.created_at).toLocaleTimeString() : nowTime(),
+    timeline: [{ time: report.created_at ? new Date(report.created_at).toLocaleTimeString() : nowTime(), label: "created", actor: report.source }],
+    notes: []
+  };
+}
 
 function App() {
   const [language, setLanguage] = useState("en");
@@ -103,6 +133,13 @@ function App() {
       items.map((item) => (item.id === id ? { ...item, ...patch } : item))
     );
   };
+
+  useEffect(() => {
+    if (!currentUser?.backendAuthenticated) return;
+    getReports()
+      .then(({ reports }) => setIncidents(reports.map(reportToIncident)))
+      .catch(() => notify("Unable to load backend reports."));
+  }, [currentUser]);
 
   if (!currentUser) {
     return (
@@ -256,9 +293,33 @@ function AuthScreen({ authMode, setAuthMode, language, setLanguage, theme, setTh
   const [form, setForm] = useState({ name: "", email: "dispatch@nerc.gov", password: "gov2026", role: "dispatchOfficer" });
   const [error, setError] = useState("");
 
-  const submit = (event) => {
+  const submit = async (event) => {
     event.preventDefault();
+    setError("");
+    const phoneCandidate = form.email.replace(/\D/g, "");
+
     if (authMode === "signup") {
+      if (phoneCandidate.length >= 9) {
+        const parts = (form.name || "Government Admin").trim().split(/\s+/);
+        const firstName = parts.shift() || "Government";
+        const lastName = parts.join(" ") || "Admin";
+        try {
+          const result = await authRegister(firstName, lastName, phoneCandidate, form.password, "admin");
+          setToken(result.token);
+          setCurrentUser({
+            id: result.user.id,
+            name: `${result.user.first_name} ${result.user.last_name}`,
+            email: result.user.phone,
+            role: "nationalCommander",
+            region: "Backend",
+            backendAuthenticated: true
+          });
+          return;
+        } catch (error) {
+          setError(error.message);
+          return;
+        }
+      }
       setCurrentUser({
         id: 99,
         name: form.name || "New Government Employee",
@@ -267,6 +328,25 @@ function AuthScreen({ authMode, setAuthMode, language, setLanguage, theme, setTh
         region: "Pending Assignment"
       });
       return;
+    }
+
+    if (phoneCandidate.length >= 9) {
+      try {
+        const result = await authLogin(phoneCandidate, form.password);
+        setToken(result.token);
+        setCurrentUser({
+          id: result.userId,
+          name: result.phone,
+          email: result.phone,
+          role: "nationalCommander",
+          region: "Backend",
+          backendAuthenticated: true
+        });
+        return;
+      } catch (error) {
+        setError(error.message);
+        return;
+      }
     }
 
     const user = STAFF.find((item) => item.email === form.email && item.password === form.password);
@@ -315,7 +395,8 @@ function AuthScreen({ authMode, setAuthMode, language, setLanguage, theme, setTh
           <label>
             {t.email}
             <input
-              type="email"
+              type="text"
+              placeholder="Phone number (e.g. 0791234567)"
               value={form.email}
               onChange={(event) => setForm({ ...form, email: event.target.value })}
               required
